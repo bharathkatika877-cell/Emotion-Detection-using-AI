@@ -1,0 +1,127 @@
+import argparse
+import json
+from typing import Dict, List
+
+# ---------- TEXT EMOTION ----------
+def predict_text_emotion(texts: List[str]) -> List[Dict]:
+    """
+    Uses a RoBERTa model fine-tuned for emotion classification.
+    Common labels: anger, joy, sadness, fear, surprise, disgust, etc.
+    """
+    from transformers import AutoTokenizer, AutoModelForSequenceClassification, TextClassificationPipeline
+    import torch
+
+    # Robust, widely-used emotion model
+    model_name = "cardiffnlp/twitter-roberta-base-emotion"  # 6-class emotions
+    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
+    model = AutoModelForSequenceClassification.from_pretrained(model_name)
+    pipe = TextClassificationPipeline(model=model, tokenizer=tokenizer, device=0 if torch.cuda.is_available() else -1)
+
+    outputs = []
+    for t in texts:
+        preds = pipe(t, top_k=None)  # list of {label, score}
+        preds_sorted = sorted(preds, key=lambda x: x["score"], reverse=True)
+        outputs.append({
+            "text": t,
+            "top_label": preds_sorted[0]["label"],
+            "top_score": float(preds_sorted[0]["score"]),
+            "distribution": [{ "label": p["label"], "score": float(p["score"]) } for p in preds_sorted]
+        })
+    return outputs
+
+
+# ---------- SPEECH EMOTION ----------
+def predict_audio_emotion(audio_path: str) -> Dict:
+    """
+    Uses a pretrained wav2vec/HubERT-like model via transformers audio-classification pipeline.
+    Works best on short, clean speech clips.
+    """
+    from transformers import pipeline
+    import torch
+
+    # Emotion recognition model for audio
+    # Alternatives: "superb/hubert-large-superb-er", "ehcalabres/wav2vec2-lg-xlsr-en-speech-emotion-recognition"
+    model_name = "superb/hubert-large-superb-er"
+    pipe = pipeline("audio-classification", model=model_name, device=0 if torch.cuda.is_available() else -1)
+
+    preds = pipe(audio_path)  # list of {label, score}
+    preds_sorted = sorted(preds, key=lambda x: x["score"], reverse=True)
+    return {
+        "audio": audio_path,
+        "top_label": preds_sorted[0]["label"],
+        "top_score": float(preds_sorted[0]["score"]),
+        "distribution": [{ "label": p["label"], "score": float(p["score"]) } for p in preds_sorted]
+    }
+
+
+# ---------- FACIAL EMOTION ----------
+def predict_image_emotion(image_path: str) -> Dict:
+    """
+    Uses the 'fer' library (CNN under the hood) to detect faces and classify emotions.
+    Returns the strongest emotion across detected faces plus per-face details.
+    """
+    from fer import FER
+    import cv2
+
+    detector = FER(mtcnn=True)  # set mtcnn=False if MTCNN causes issues
+    img = cv2.imread(image_path)
+    if img is None:
+        raise FileNotFoundError(f"Could not read image: {image_path}")
+
+    # Detect multiple faces with emotion scores
+    results = detector.detect_emotions(img)  # list of {box: (x,y,w,h), emotions: {emo: score}}
+    if not results:
+        return {
+            "image": image_path,
+            "error": "No face detected",
+            "faces": []
+        }
+
+    faces = []
+    for r in results:
+        emotions = r["emotions"]
+        top_label = max(emotions, key=emotions.get)
+        faces.append({
+            "box_xywh": list(map(int, r["box"])),
+            "top_label": top_label,
+            "top_score": float(emotions[top_label]),
+            "distribution": [{ "label": k, "score": float(v) } for k, v in sorted(emotions.items(), key=lambda kv: kv[1], reverse=True)]
+        })
+
+    # Aggregate strongest face emotion (by confidence)
+    strongest = max(faces, key=lambda f: f["top_score"])
+    return {
+        "image": image_path,
+        "summary_top_label": strongest["top_label"],
+        "summary_top_score": strongest["top_score"],
+        "faces": faces
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Emotion recognition for text, audio, and images.")
+    parser.add_argument("--text", nargs="+", help="One or more text snippets.")
+    parser.add_argument("--audio", help="Path to an audio file (.wav/.flac/.mp3).")
+    parser.add_argument("--image", help="Path to an image file (.jpg/.png).")
+    args = parser.parse_args()
+
+    results = {}
+
+    if args.text:
+        results["text"] = predict_text_emotion(args.text)
+
+    if args.audio:
+        results["audio"] = predict_audio_emotion(args.audio)
+
+    if args.image:
+        results["image"] = predict_image_emotion(args.image)
+
+    if not results:
+        print("Nothing to do. Provide --text, --audio, or --image.")
+        return
+
+    print(json.dumps(results, indent=2, ensure_ascii=False))
+
+
+if _name_ == "_main_":
+    main()
